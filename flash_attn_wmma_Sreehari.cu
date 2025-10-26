@@ -1,3 +1,4 @@
+
 // FlashAttention (forward) – FP32 baseline + WMMA (Tensor Cores)
 // - Streaming softmax (stable): running (m_i, l_i) per row across K/V tiles
 // - WMMA path uses FP16 inputs and FP32 accumulation
@@ -66,7 +67,7 @@ static void flash_attn_cpu(
           max_s = std::max(max_s, s);
         }
         // 2) softmax
-        double denom = 0.0;
+        double denom = 0.f;
         for (int j = 0; j < N; ++j) {
           float e = (row[j] == -INFINITY) ? 0.f : std::exp(row[j] - max_s);
           row[j] = e;
@@ -85,83 +86,6 @@ static void flash_attn_cpu(
         }
       }
     }
-  }
-}
-
-// ----------------------- FP32 baseline kernel -----------------------
-// Each block computes one query row (grid.x = N) for one (B,H) (grid.z = B*H).
-// Shared memory holds: s_scores[N], s_exp[N]
-__global__ void flash_attn_fp32_kernel(
-    const float* __restrict__ Q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
-    float* __restrict__ O,
-    int N, int D, int Dv, bool causal)
-{
-  const int bh = blockIdx.z;                 // which (B,H)
-  const int qi = blockIdx.x;                 // which query row
-  if (qi >= N) return;
-
-  const float* Qbh = Q + (size_t)bh*N*D;
-  const float* Kbh = K + (size_t)bh*N*D;
-  const float* Vbh = V + (size_t)bh*N*Dv;
-  float*       Obh = O + (size_t)bh*N*Dv;
-
-  extern __shared__ float s_mem[];
-  float* s_scores = s_mem;            // size N
-  float* s_exp    = s_mem + N;        // size N
-
-  // compute scores[qi, j]
-  const float scale = 1.f / sqrtf((float)D);
-  const int tx = threadIdx.x;
-
-  for (int j = tx; j < N; j += blockDim.x) {
-    float s = 0.f;
-    if (!causal || j <= qi) {
-      const float* qi_ptr = &Qbh[qi*D];
-      const float* kj_ptr = &Kbh[j*D];
-      for (int d = 0; d < D; ++d) s += qi_ptr[d] * kj_ptr[d];
-      s *= scale;
-    } else {
-      s = -INFINITY;
-    }
-    s_scores[j] = s;
-  }
-  __syncthreads();
-
-  // row-wise max
-  float m = -INFINITY;
-  for (int j = tx; j < N; j += blockDim.x) m = fmaxf(m, s_scores[j]);
-  __shared__ float s_max;
-  if (tx == 0) s_max = -INFINITY;
-  __syncthreads();
-  atomicMax((int*)&s_max, __float_as_int(m));
-  __syncthreads();
-  m = s_max;
-
-  // softmax numerators
-  //double denom = 0.0;
-  for (int j = tx; j < N; j += blockDim.x) {
-    float e = (s_scores[j] == -INFINITY) ? 0.f : expf(s_scores[j] - m);
-    s_exp[j] = e;
-  }
-  __syncthreads();
-
-  // reduce denom on one thread (simple; N<=few hundreds in tests)
-  if (tx == 0) {
-    double sum = 0.0;
-    for (int j = 0; j < N; ++j) sum += s_exp[j];
-    s_max = (float)sum; // reuse s_max as scratch for denom
-  }
-  __syncthreads();
-  float inv = s_max > 0.f ? 1.f / s_max : 0.f;
-
-  // O[qi] = sum_j softmax * V[j]
-  for (int dv = tx; dv < Dv; dv += blockDim.x) {
-    float acc = 0.f;
-    for (int j = 0; j < N; ++j)
-      acc += s_exp[j] * inv * Vbh[j*Dv + dv];
-    Obh[qi*Dv + dv] = acc;
   }
 }
 
@@ -412,18 +336,6 @@ int main() {
     CHECK_CUDA(cudaMemcpy(dVh, Vh.data(), szV *sizeof(__half), cudaMemcpyHostToDevice));
     CHECK_CUDA(cudaMemset(dO, 0, szO*sizeof(float)));
 
-    // --- FP32 baseline (optional timing/reference on GPU) ---
-    {
-      dim3 grid_fp32(N, 1, BH);
-      int threads = 128;
-      if (threads > N) threads = (N >= 64 ? 64 : 32);
-      if (threads < 32) threads = 32;
-      dim3 block_fp32(threads);
-      size_t smem_fp32 = (size_t)2 * N * sizeof(float); // scores + exp
-      flash_attn_fp32_kernel<<<grid_fp32, block_fp32, smem_fp32>>>(dQ, dK, dV, dO, N, D, Dv, causal);
-      CHECK_CUDA(cudaDeviceSynchronize());
-    }
-
     // --- WMMA (Tensor Core) forward w/ FP16 inputs ---
     {
       dim3 block_wmma(16, 32, 1);                      // 512 threads/block
@@ -460,3 +372,4 @@ int main() {
 
   return 0;
 }
+
